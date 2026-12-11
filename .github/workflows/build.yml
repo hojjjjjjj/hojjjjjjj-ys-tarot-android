@@ -7,7 +7,102 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: unzip -q -o *.zip -d proj
+      - name: Unzip
+        run: |
+          mkdir -p proj
+          for z in *.zip; do unzip -q -o "$z" -d proj || true; done
+          echo "== 압축 안 내용 =="; find proj -maxdepth 4 -not -path '*/img/*' | head -60
+      - name: Make Android project
+        run: |
+          WEB=$(dirname "$(find proj -name index.html -not -path '*/__MACOSX/*' | head -1)")
+          echo "웹 파일 위치: $WEB"
+          test -f "$WEB/index.html"
+          A=android
+          mkdir -p $A/app/src/main/assets/www $A/app/src/main/java/com/ys/tarot $A/app/src/main/res/values $A/app/src/main/res/mipmap-xxxhdpi
+          cp -r "$WEB"/. $A/app/src/main/assets/www/
+          cp $A/app/src/main/assets/www/img/icon-192.png $A/app/src/main/res/mipmap-xxxhdpi/ic_launcher.png
+          cd $A
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "YSTarot"
+          include ':app'
+          EOF
+          echo "plugins { id 'com.android.application' version '8.7.3' apply false }" > build.gradle
+          printf 'org.gradle.jvmargs=-Xmx2048m\nandroid.useAndroidX=true\n' > gradle.properties
+          keytool -genkeypair -keystore app/ys.keystore -storepass ystarot123 -keypass ystarot123 -alias ys -keyalg RSA -keysize 2048 -validity 20000 -dname "CN=YS Tarot"
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'com.ys.tarot'
+              compileSdk 35
+              defaultConfig { applicationId 'com.ys.tarot'; minSdk 24; targetSdk 35; versionCode 1; versionName '1.0' }
+              signingConfigs { ys { storeFile file('ys.keystore'); storePassword 'ystarot123'; keyAlias 'ys'; keyPassword 'ystarot123' } }
+              buildTypes { release { minifyEnabled false; signingConfig signingConfigs.ys } }
+              lint { checkReleaseBuilds false; abortOnError false }
+              compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
+          }
+          dependencies { implementation 'androidx.webkit:webkit:1.12.1' }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET" />
+              <application android:label="YS 타로" android:icon="@mipmap/ic_launcher" android:theme="@style/AppTheme">
+                  <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="portrait"
+                      android:configChanges="orientation|screenSize|keyboardHidden">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/res/values/themes.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <color name="bg">#F6DDD0</color>
+              <style name="AppTheme" parent="android:Theme.Material.Light.NoActionBar">
+                  <item name="android:statusBarColor">#F6DDD0</item>
+                  <item name="android:navigationBarColor">#F6DDD0</item>
+                  <item name="android:windowLightStatusBar">true</item>
+                  <item name="android:windowBackground">@color/bg</item>
+              </style>
+          </resources>
+          EOF
+          cat > app/src/main/java/com/ys/tarot/MainActivity.java <<'EOF'
+          package com.ys.tarot;
+          import android.app.Activity;
+          import android.os.Bundle;
+          import android.webkit.WebResourceRequest;
+          import android.webkit.WebResourceResponse;
+          import android.webkit.WebView;
+          import android.webkit.WebViewClient;
+          import androidx.webkit.WebViewAssetLoader;
+          public class MainActivity extends Activity {
+              private WebView web;
+              @Override protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  final WebViewAssetLoader loader = new WebViewAssetLoader.Builder()
+                      .addPathHandler("/assets/", new WebViewAssetLoader.AssetsPathHandler(this)).build();
+                  web = new WebView(this);
+                  web.getSettings().setJavaScriptEnabled(true);
+                  web.getSettings().setDomStorageEnabled(true);
+                  web.setWebViewClient(new WebViewClient() {
+                      @Override public WebResourceResponse shouldInterceptRequest(WebView v, WebResourceRequest r) {
+                          return loader.shouldInterceptRequest(r.getUrl());
+                      }
+                  });
+                  setContentView(web);
+                  if (b != null) web.restoreState(b);
+                  else web.loadUrl("https://appassets.androidplatform.net/assets/www/index.html");
+              }
+              @Override protected void onSaveInstanceState(Bundle o) { super.onSaveInstanceState(o); web.saveState(o); }
+              @SuppressWarnings("deprecation")
+              @Override public void onBackPressed() { if (web.canGoBack()) web.goBack(); else super.onBackPressed(); }
+          }
+          EOF
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -17,12 +112,11 @@ jobs:
           gradle-version: '8.11.1'
       - name: Build
         run: |
-          D=$(dirname "$(find proj -name settings.gradle -not -path '*/__MACOSX/*' | head -1)")
-          echo "프로젝트 위치: $D"
-          cd "$D"
+          cd android
           gradle :app:assembleRelease --no-daemon
           cp app/build/outputs/apk/release/app-release.apk "$GITHUB_WORKSPACE/YS-Tarot.apk"
-      - env:
+      - name: Release
+        env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release delete latest --yes --cleanup-tag || true
